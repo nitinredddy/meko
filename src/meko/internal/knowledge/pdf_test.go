@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -234,6 +235,137 @@ func readPDF(t *testing.T, data []byte) string {
 		t.Fatal(err)
 	}
 	return text
+}
+
+func pdfPieces(t *testing.T, data []byte) []pdf.Text {
+	t.Helper()
+	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts, ok := pageText(r.Page(1), &budget{ctx: context.Background(), ops: minOps, text: 1 << 20})
+	if !ok {
+		t.Fatal("could not read page text")
+	}
+	return texts
+}
+
+func widthsFont(f *pdfFile, first int, widths []int, encoding, toUnicode string) int {
+	var w strings.Builder
+	for i, width := range widths {
+		if i > 0 {
+			w.WriteByte(' ')
+		}
+		fmt.Fprint(&w, width)
+	}
+	entries := fmt.Sprintf("/FirstChar %d /LastChar %d /Widths [%s]", first, first+len(widths)-1, w.String())
+	if encoding != "" {
+		entries += " /Encoding /" + encoding
+	}
+	if toUnicode != "" {
+		cmap := f.stream("", toUnicode)
+		entries += fmt.Sprintf(" /ToUnicode %d 0 R", cmap)
+	}
+	return f.add("<< /Type /Font /Subtype /Type1 /BaseFont /Demo " + entries + " >>")
+}
+
+func checkPDFPieces(t *testing.T, got []pdf.Text, want []struct {
+	s    string
+	x, w float64
+}) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d text pieces, want %d: %#v", len(got), len(want), got)
+	}
+	for i, piece := range got {
+		if piece.S != want[i].s || math.Abs(piece.X-want[i].x) > 1e-9 || math.Abs(piece.W-want[i].w) > 1e-9 {
+			t.Errorf("piece %d = {S:%q X:%g W:%g}, want {S:%q X:%g W:%g}",
+				i, piece.S, piece.X, piece.W, want[i].s, want[i].x, want[i].w)
+		}
+	}
+}
+
+func TestPDFWidthSimpleCharactersAndLigature(t *testing.T) {
+	t.Run("ordinary single-byte characters", func(t *testing.T) {
+		var f pdfFile
+		font := widthsFont(&f, 65, []int{500, 600}, "WinAnsiEncoding", "")
+		content := f.stream("", "BT /F1 12 Tf 72 700 Td (AB) Tj ET")
+		data := f.bytes(f.page(resources(font), content))
+
+		checkPDFPieces(t, pdfPieces(t, data), []struct {
+			s    string
+			x, w float64
+		}{{"A", 72, 6}, {"B", 78, 7.2}})
+		if got := readPDF(t, data); got != "AB" {
+			t.Errorf("text = %q, want %q", got, "AB")
+		}
+	})
+
+	const cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n" +
+		"1 begincodespacerange <01> <03> endcodespacerange\n" +
+		"3 beginbfchar\n<01> <00660069>\n<02> <0078>\n<03> <0079>\n" +
+		"endbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end"
+	t.Run("ligature and following characters", func(t *testing.T) {
+		var f pdfFile
+		font := widthsFont(&f, 1, []int{700, 300, 400}, "", cmap)
+		content := f.stream("", "BT /F1 12 Tf 72 700 Td 1 Tc <010203> Tj ET")
+		data := f.bytes(f.page(resources(font), content))
+
+		checkPDFPieces(t, pdfPieces(t, data), []struct {
+			s    string
+			x, w float64
+		}{{"fi", 72, 8.4}, {"x", 81.4, 3.6}, {"y", 86, 4.8}})
+		if got := readPDF(t, data); got != "fixy" {
+			t.Errorf("text = %q, want %q", got, "fixy")
+		}
+	})
+}
+
+func TestPDFWidthWordReconstruction(t *testing.T) {
+	const cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n" +
+		"1 begincodespacerange <01> <02> endcodespacerange\n" +
+		"2 beginbfchar\n<01> <00660069>\n<02> <0078>\n" +
+		"endbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end"
+	var f pdfFile
+	font := widthsFont(&f, 1, []int{700, 300}, "", cmap)
+	content := f.stream("", "BT /F1 12 Tf 72 700 Td [<01> -300 <02>] TJ ET")
+	data := f.bytes(f.page(resources(font), content))
+
+	checkPDFPieces(t, pdfPieces(t, data), []struct {
+		s    string
+		x, w float64
+	}{{"fi", 72, 8.4}, {"x", 84, 3.6}})
+	if got := readPDF(t, data); got != "fi x" {
+		t.Errorf("text = %q, want %q", got, "fi x")
+	}
+}
+
+func TestPDFWidthEmptyToUnicodeMapping(t *testing.T) {
+	const cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n" +
+		"1 begincodespacerange <01> <03> endcodespacerange\n" +
+		"3 beginbfchar\n<01> <0041>\n<02> <>\n<03> <0042>\n" +
+		"endbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end"
+	var f pdfFile
+	font := widthsFont(&f, 1, []int{500, 100, 400}, "", cmap)
+	content := f.stream("", "BT /F1 12 Tf 72 700 Td <010203> Tj ET")
+	data := f.bytes(f.page(resources(font), content))
+
+	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &budget{ctx: context.Background(), ops: minOps, text: 100}
+	pieces := pdfPageText(r.Page(1), b)
+	checkPDFPieces(t, pieces, []struct {
+		s    string
+		x, w float64
+	}{{"A", 72, 6}, {"", 78, 1.2}, {"B", 79.2, 4.8}})
+	if b.text != 98 {
+		t.Errorf("text budget remaining = %d, want 98", b.text)
+	}
+	if got := readPDF(t, data); got != "AB" {
+		t.Errorf("text = %q, want %q", got, "AB")
+	}
 }
 
 // libraryText is the text the library's own Page.Content() draws on a PDF's first page, and

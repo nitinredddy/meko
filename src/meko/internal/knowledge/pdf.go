@@ -300,20 +300,75 @@ func (in *contentReader) show(s string) {
 	if i := strings.Index(f, "+"); i >= 0 {
 		f = f[i+1:]
 	}
+	if g.Tf.V.Key("Subtype").Name() == "Type0" || !simpleFontByteEncoding(g.Tf) {
+		// Composite fonts and unsupported simple encodings keep their existing decoding path.
+		in.showDecoded(s, enc.Decode(s), f)
+		return
+	}
+	if g.Tf.V.Key("Encoding").Kind() == pdf.Null && g.Tf.V.Key("ToUnicode").Kind() == pdf.Stream {
+		whole := enc.Decode(s)
+		pieces := make([]string, len(s))
+		var joined strings.Builder
+		for i := range len(s) {
+			pieces[i] = enc.Decode(s[i : i+1])
+			if !utf8.ValidString(pieces[i]) {
+				in.showDecoded(s, whole, f)
+				return
+			}
+			joined.WriteString(pieces[i])
+		}
+		if joined.String() != whole {
+			in.showDecoded(s, whole, f)
+			return
+		}
+		for i, decoded := range pieces {
+			in.showGlyph(decoded, f, g.Tf.Width(int(s[i])))
+		}
+		return
+	}
+	for i := 0; i < len(s); i++ {
+		code := s[i]
+		decoded := enc.Decode(s[i : i+1])
+		in.showGlyph(decoded, f, g.Tf.Width(int(code)))
+	}
+}
+
+func (in *contentReader) showDecoded(s, decoded, font string) {
 	n := 0
-	for _, ch := range enc.Decode(s) {
+	for _, ch := range decoded {
 		var w0 float64
 		if n < len(s) {
-			w0 = g.Tf.Width(int(s[n]))
+			w0 = in.g.Tf.Width(int(s[n]))
 		}
 		n++
-		trm := matrix{{g.Tfs * g.Th, 0, 0}, {0, g.Tfs, 0}, {0, g.Trise, 1}}.mul(g.Tm).mul(g.CTM)
-		in.text = append(in.text, pdf.Text{
-			Font: f, FontSize: trm[0][0], X: trm[2][0], Y: trm[2][1], W: w0 / 1000 * trm[0][0], S: string(ch),
-		})
-		in.b.add(utf8.RuneLen(ch))
-		g.Tm = translate((w0/1000*g.Tfs+g.Tc)*g.Th, 0).mul(g.Tm)
+		in.showGlyph(string(ch), font, w0)
 	}
+}
+
+func simpleFontByteEncoding(f pdf.Font) bool {
+	if f.V.Kind() != pdf.Dict {
+		return false
+	}
+	enc := f.V.Key("Encoding")
+	switch enc.Kind() {
+	case pdf.Null, pdf.Dict:
+		return true
+	case pdf.Name:
+		return enc.Name() == "WinAnsiEncoding" || enc.Name() == "MacRomanEncoding"
+	default:
+		return false
+	}
+}
+
+// showGlyph records one positioned glyph and advances text state once for its full Unicode text.
+func (in *contentReader) showGlyph(s, font string, w0 float64) {
+	g := &in.g
+	trm := matrix{{g.Tfs * g.Th, 0, 0}, {0, g.Tfs, 0}, {0, g.Trise, 1}}.mul(g.Tm).mul(g.CTM)
+	in.text = append(in.text, pdf.Text{
+		Font: font, FontSize: trm[0][0], X: trm[2][0], Y: trm[2][1], W: w0 / 1000 * trm[0][0], S: s,
+	})
+	in.b.add(len(s))
+	g.Tm = translate((w0/1000*g.Tfs+g.Tc)*g.Th, 0).mul(g.Tm)
 }
 
 // rawText decodes a string as its bytes, for a font with no encoding the library knows.
