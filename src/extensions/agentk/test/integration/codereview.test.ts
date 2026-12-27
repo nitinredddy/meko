@@ -140,6 +140,10 @@ describe('code review before the PR (real session host + git, fake claude runnin
     run(env.core.db, `UPDATE code_reviews SET state = 'done' WHERE task_id = ?`, s.id);
     // Once done, the review session stops (its findings stay with the review); the task's worktree stays.
     await waitFor(() => env.core.sessions.row(childId), (x) => x.desired === 'archived', 10000, 'the review session to stop');
+    await env.core.sessions.onHook(child.hook_token, { hook_event_name: 'SessionEnd', reason: 'other' });
+    expect(env.core.sessions.get(s.id).codeReview!.state).toBe('done');
+    expect(all<{ text: string | null }>(env.core.db,
+      "SELECT text FROM session_events WHERE session_id = ? AND kind = 'review' AND text LIKE 'Code review failed:%'", s.id)).toEqual([]);
     expect(env.core.sessions.get(s.id).codeReview!.sessionId).toBeNull();
     expect(env.core.sessions.row(s.id).worktree_released).toBe(0);
 
@@ -150,6 +154,125 @@ describe('code review before the PR (real session host + git, fake claude runnin
     expect(env.core.sessions.get(s.id).codeReview!.addressed).toBe(false);
     env.core.reviews.onTool(env.core.sessions.row(s.id), 'review_outcome', { outcomes: [{ key: kept[0].key, status: 'declined', note: 'On purpose.' }] });
     expect(env.core.sessions.get(s.id).codeReview).toMatchObject({ addressed: true, counts: { blocker: 1, major: 1, minor: 0 } });
+  });
+
+  it('fails a review and tells its task when the review session ends without a Stop hook', async () => {
+    const s = await task({ review: { strategy: 'sirius-1.0' } });
+    // Hold the review session inside its turn so the test can submit its report before SessionEnd.
+    writeFileSync(join(env.fakeDir, 'turn-ms'), '60000');
+    await env.core.reviews.runNow(env.core.sessions.row(s.id), 'you', { describe: false });
+    const review = await waitFor(
+      () => all<{ id: string; state: string; session_id: string | null }>(env.core.db,
+        'SELECT id, state, session_id FROM code_reviews WHERE task_id = ? ORDER BY created_at DESC LIMIT 1', s.id)[0],
+      (r) => r?.state === 'sweeping' && !!r.session_id, 20000, 'the review child and its sweep',
+    );
+    const child = env.core.sessions.row(review.session_id!);
+    await waitFor(() => env.core.sessions.row(child.id), (row) => row.status === 'working', 10000, 'the review turn');
+
+    const before = {
+      review: all<{ state: string }>(env.core.db, 'SELECT state FROM code_reviews WHERE id = ?', review.id)[0],
+      steps: all<{ step: string; report_json: string }>(env.core.db,
+        'SELECT step, report_json FROM code_review_steps WHERE review_id = ?', review.id),
+      child: env.core.sessions.row(child.id),
+      parentEvents: all<{ kind: string; text: string | null }>(env.core.db,
+        'SELECT kind, text FROM session_events WHERE session_id = ? ORDER BY id', s.id),
+      parent: all<{ status: string; pending_prompts: string }>(env.core.db,
+        'SELECT status, pending_prompts FROM sessions WHERE id = ?', s.id)[0],
+    };
+    expect(before.review.state).toBe('sweeping');
+    expect(before.steps).toEqual([]);
+
+    const report = { summary: 'LGTM', findings: [] };
+    const reply = await env.core.sessions.onMod(child.hook_token, '/tools', {
+      v: 1, tool: 'review_report', input: { step: 'r1s1:all', report },
+    }, new AbortController().signal);
+    expect(reply).toMatchObject({ status: 200, body: { text: expect.stringContaining("Kode has the all pass's report (0 findings)."), isError: false } });
+    expect(all<{ step: string; report_json: string }>(env.core.db,
+      'SELECT step, report_json FROM code_review_steps WHERE review_id = ?', review.id)).toEqual([
+      expect.objectContaining({ step: 'r1s1:all', report_json: JSON.stringify({ pass: 'all', round: 1, sweep: 1, summary: 'LGTM', findings: [] }) }),
+    ]);
+
+    await env.core.sessions.onHook(child.hook_token, { hook_event_name: 'SessionEnd', reason: 'other' });
+    const after = {
+      review: all<{ state: string; detail: string | null }>(env.core.db,
+        'SELECT state, detail FROM code_reviews WHERE id = ?', review.id)[0],
+      steps: all<{ step: string; report_json: string }>(env.core.db,
+        'SELECT step, report_json FROM code_review_steps WHERE review_id = ?', review.id),
+      child: env.core.sessions.row(child.id),
+      parentEvents: all<{ kind: string; text: string | null }>(env.core.db,
+        'SELECT kind, text FROM session_events WHERE session_id = ? ORDER BY id', s.id),
+      parent: all<{ status: string; pending_prompts: string }>(env.core.db,
+        'SELECT status, pending_prompts FROM sessions WHERE id = ?', s.id)[0],
+    };
+
+    // The report stays persisted, but an active review whose child exits is a failure, not a
+    // completed review. The parent gets the failure event through the same runner failure path.
+    expect({
+      review: after.review,
+      child: { desired: after.child.desired, status: after.child.status },
+      parentEvents: after.parentEvents.filter((e) => e.kind === 'review'),
+      parent: after.parent,
+    }).toMatchObject({
+      review: { state: 'failed', detail: 'its session ended' },
+      child: { desired: 'running', status: 'exited' },
+      parent: { status: before.parent.status, pending_prompts: before.parent.pending_prompts },
+      parentEvents: expect.arrayContaining([
+        expect.objectContaining({ text: expect.stringContaining('Code review failed: its session ended.') }),
+      ]),
+    });
+    await env.core.sessions.onHook(child.hook_token, { hook_event_name: 'SessionEnd', reason: 'other' });
+    expect(all<{ text: string | null }>(env.core.db,
+      "SELECT text FROM session_events WHERE session_id = ? AND kind = 'review' AND text LIKE 'Code review failed:%'", s.id)).toHaveLength(1);
+  });
+
+  it('does not progress a Stop queued behind an unexpected review SessionEnd', async () => {
+    const s = await task({ review: { strategy: 'sirius-1.0' } });
+    writeFileSync(join(env.fakeDir, 'turn-ms'), '60000');
+    await env.core.reviews.runNow(env.core.sessions.row(s.id), 'you', { describe: false });
+    const review = await waitFor(
+      () => all<{ id: string; state: string; session_id: string | null }>(env.core.db,
+        'SELECT id, state, session_id FROM code_reviews WHERE task_id = ? ORDER BY created_at DESC LIMIT 1', s.id)[0],
+      (r) => r?.state === 'sweeping' && !!r.session_id, 20000, 'the active review child',
+    );
+    const child = env.core.sessions.row(review.session_id!);
+    await waitFor(() => env.core.sessions.row(child.id), (row) => row.status === 'working', 10000, 'the review turn');
+
+    let releaseSubmit!: () => void;
+    let submitEntered!: () => void;
+    const submitGate = new Promise<void>((resolve) => { releaseSubmit = resolve; });
+    const entered = new Promise<void>((resolve) => { submitEntered = resolve; });
+    const originalSubmit = env.core.sessions.submit.bind(env.core.sessions);
+    let childSubmits = 0;
+    const submit = vi.spyOn(env.core.sessions, 'submit').mockImplementation(async (id, text, lost) => {
+      if (id === child.id) {
+        childSubmits++;
+        if (childSubmits === 1) {
+          submitEntered();
+          await submitGate;
+          return;
+        }
+      }
+      await originalSubmit(id, text, lost);
+    });
+
+    let sessionEnd: Promise<void> | undefined;
+    try {
+      await env.core.sessions.onHook(child.hook_token, { hook_event_name: 'Stop' });
+      await entered;
+      sessionEnd = env.core.sessions.onHook(child.hook_token, { hook_event_name: 'SessionEnd', reason: 'other' });
+      await env.core.sessions.onHook(child.hook_token, { hook_event_name: 'Stop' });
+      releaseSubmit();
+      await sessionEnd;
+      await env.core.reviews.settled(review.id);
+    } finally {
+      releaseSubmit();
+      submit.mockRestore();
+    }
+
+    expect(env.core.reviews.detail(s.id).review).toMatchObject({ state: 'failed', detail: 'its session ended' });
+    expect(childSubmits).toBe(1);
+    expect(all<{ text: string | null }>(env.core.db,
+      "SELECT text FROM session_events WHERE session_id = ? AND kind = 'review' AND text LIKE 'Code review failed:%'", s.id)).toHaveLength(1);
   });
 
   it('scores the candidates in batches of 5, and asks again for a missing score in a batch of its own', async () => {
@@ -667,8 +790,18 @@ describe('code review before the PR (real session host + git, fake claude runnin
       const s = await task({ review: { strategy: 'sirius-1.0' } });
       await expect(env.core.sessions.action(s.id, 'review-cancel')).rejects.toThrow(/No code review is running/);
       await env.core.sessions.action(s.id, 'review-run');
+      const review = await waitFor(
+        () => all<{ id: string; session_id: string | null }>(env.core.db,
+          'SELECT id, session_id FROM code_reviews WHERE task_id = ? ORDER BY created_at DESC LIMIT 1', s.id)[0],
+        (r) => !!r?.session_id, 10000, 'the review child to start',
+      );
+      const child = env.core.sessions.row(review.session_id!);
       await env.core.sessions.action(s.id, 'review-cancel');
       expect(env.core.sessions.get(s.id).codeReview).toMatchObject({ state: 'cancelled', onDemand: true });
+      await env.core.sessions.onHook(child.hook_token, { hook_event_name: 'SessionEnd', reason: 'other' });
+      expect(env.core.sessions.get(s.id).codeReview!.state).toBe('cancelled');
+      expect(all<{ text: string | null }>(env.core.db,
+        "SELECT text FROM session_events WHERE session_id = ? AND kind = 'review' AND text LIKE 'Code review failed:%'", s.id)).toEqual([]);
       await expect(env.core.sessions.action(s.id, 'review-open-anyway')).rejects.toThrow(/no stopped code review/);
       // Run again, to the end: leaving Code makes it stale, so a move back to Pull Request reviews again.
       await described(s, 1);
