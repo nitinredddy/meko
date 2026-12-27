@@ -890,6 +890,18 @@ export class CodeReviews {
     return true;
   }
 
+  /** A review child exited while its review was still active, without completing a turn. */
+  async unexpectedSessionEnd(row: SessionRow): Promise<void> {
+    if (row.kind !== 'code-review') return;
+    const r = this.bySession(row.id);
+    if (!r || !RUNNING.includes(r.state)) return;
+    this.kick(r.id, async () => {
+      const current = this.review(r.id);
+      if (current && RUNNING.includes(current.state)) throw new Error('its session ended');
+    });
+    await this.settled(r.id);
+  }
+
   /**
    * The turn that took a review's fix prompt from the queue ended (Lifecycle, at its `local-review`
    * entry): the next round reviews the change again. Past an interrupt, an Open PR's review in Code
@@ -912,6 +924,10 @@ export class CodeReviews {
    */
   private async turnEnded(id: string, interrupted: boolean): Promise<void> {
     const r = this.mustReview(id);
+    if (!RUNNING.includes(r.state)) {
+      this.queued.delete(id);
+      return;
+    }
     const turns = HARNESS_CAPS[harnessOf(this.core.sessions.row(r.task_id).harness)].reviewSteps === 'turns';
     const queue = this.queued.get(id);
     if (turns && !interrupted && !queue && !this.taskMovedOn(r)) {

@@ -1977,6 +1977,7 @@ export class SessionManager {
         if (this.stopping.has(id) || this.idleStopping.has(id) || sessionRow(this.db, id)?.idle_stopped_at) break;
         if (cut) this.update(id, { interrupted: 1 });
         this.setStatus(id, 'exited', p.reason ? `Claude exited (${String(p.reason)})` : 'Claude exited');
+        if (row.kind === 'code-review') await this.core.reviews.unexpectedSessionEnd(this.row(id));
         break;
       }
     }
